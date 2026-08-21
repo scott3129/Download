@@ -1,0 +1,20 @@
+# Scraped data (copyrighted; do not commit)
+output/
+*.pdf
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets / Google auth
+.env
+credentials.json
+client_secret*.json
+token.json
+service-account*.json
+*.pem
+
+# OS
+.DS_Store
