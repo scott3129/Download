@@ -47,6 +47,22 @@ CATEGORY_JSON_PATHS = [
     "employee-voluntary-solutions",
 ]
 
+CATEGORY_LABELS = {
+    "health": "健康",
+    "life": "人壽",
+    "save": "儲蓄",
+    "invest": "投資",
+    "general-insurance": "一般保險",
+    "group-insurance": "團體保險",
+    "employee-voluntary-solutions": "僱員自選方案",
+    "mpf": "強積金",
+    "orso": "公積金",
+    "macau-pension": "澳門退休金",
+    "vhis": "自願醫保計劃",
+    "medical": "醫療保障",
+    "critical-illness": "危疾保障",
+}
+
 BROCHURE_PAGES = [
     f"{BASE_URL}/{LANG}/help-and-support/product-brochures-individuals",
     f"{BASE_URL}/{LANG}/help-and-support/product-brochures-corporations",
@@ -99,6 +115,13 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def overview_value(overview: dict[str, str], *needles: str) -> str:
+    for key, value in (overview or {}).items():
+        if any(needle in key for needle in needles):
+            return value
+    return ""
+
+
 def clean_text(value: Any) -> str:
     if value is None:
         return ""
@@ -116,13 +139,35 @@ def normalize_pdf_url(url: str) -> str:
     return url
 
 
+def is_blocked_pdf(url: str) -> bool:
+    lower = url.lower()
+    return any(
+        bit in lower
+        for bit in (
+            "/form-library/claims/",
+            "/premieragency/",
+            "/aia-connect",
+        )
+    )
+
+
 def is_product_pdf(url: str) -> bool:
     lower = url.lower()
-    if not lower.endswith(".pdf"):
-        return False
-    if "/form-library/claims/" in lower or "/premieragency/" in lower:
+    if not lower.endswith(".pdf") or is_blocked_pdf(url):
         return False
     return any(hint in lower for hint in PRODUCT_PDF_HINTS)
+
+
+def is_downloadable_pdf(url: str) -> bool:
+    lower = url.lower()
+    if not lower.endswith(".pdf") or is_blocked_pdf(url):
+        return False
+    host = urlparse(url).netloc
+    return host.endswith("aia.com.hk") or host == ""
+
+
+def display_label(slug: str) -> str:
+    return CATEGORY_LABELS.get(slug, slug.replace("-", " "))
 
 
 def public_product_url(path: str) -> str:
@@ -248,7 +293,7 @@ def discover_from_listings(http: PoliteSession) -> list[dict[str, Any]]:
                 "url": page_url,
                 "name": clean_text(item.get("title") or item.get("name")),
                 "description": clean_text(item.get("description")),
-                "category": tag_leaf((item.get("category") or [None])[0]),
+                "category": tag_leaf((item.get("category") or [None])[0]) or cat,
                 "subcategory": [
                     x.get("title") or tag_leaf(x.get("id"))
                     for x in (item.get("subcategoryWithTitle") or [])
@@ -259,6 +304,7 @@ def discover_from_listings(http: PoliteSession) -> list[dict[str, Any]]:
                 "is_vitality": bool(item.get("isVitality")),
                 "listing_path": item.get("path") or item.get("id"),
                 "source": "category-json",
+                "sort_index": len(found),
             }
             found[page_url] = record
     return list(found.values())
@@ -282,29 +328,37 @@ def discover_from_sitemap(http: PoliteSession) -> list[str]:
     return sorted(set(product_urls))
 
 
+def _payload_from_data_form(raw: str) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    for candidate in (raw, html_lib.unescape(raw)):
+        try:
+            data = json.loads(candidate)
+            if isinstance(data, list):
+                return [row for row in data if isinstance(row, dict)]
+        except json.JSONDecodeError:
+            continue
+    return []
+
+
 def parse_brochure_catalog(html: str, page_url: str) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
-    encoded = re.search(r"\[\{(?:&quot;|&#34;)question(?:&quot;|&#34;):.*?\]", html)
-    if encoded:
-        try:
-            payload = json.loads(html_lib.unescape(encoded.group(0)))
-            for row in payload:
-                url = urljoin(BASE_URL, normalize_pdf_url(row.get("url") or ""))
-                if not is_product_pdf(url):
-                    continue
-                items.append(
-                    {
-                        "name": clean_text(row.get("answer")),
-                        "topic": clean_text(row.get("topic")),
-                        "section": clean_text(row.get("question")),
-                        "pdf_url": url,
-                        "source_page": page_url,
-                    }
-                )
-        except json.JSONDecodeError:
-            pass
-
     soup = BeautifulSoup(html, "lxml")
+    for node in soup.find_all(attrs={"data-form": True}):
+        for row in _payload_from_data_form(node.get("data-form") or ""):
+            url = urljoin(BASE_URL, normalize_pdf_url(row.get("url") or ""))
+            if not is_product_pdf(url):
+                continue
+            items.append(
+                {
+                    "name": clean_text(row.get("answer")),
+                    "topic": clean_text(row.get("topic")),
+                    "section": clean_text(row.get("question")),
+                    "pdf_url": url,
+                    "source_page": page_url,
+                }
+            )
+
     for node in soup.select("[data-documentslabel]"):
         name = clean_text(node.get("data-documentslabel"))
         link = node.find("a", href=True)
@@ -367,12 +421,12 @@ def parse_product_page(html: str, url: str) -> dict[str, Any]:
     for link in soup.select("a[href]"):
         href = link.get("href") or ""
         abs_url = urljoin(BASE_URL, normalize_pdf_url(href))
-        if not is_product_pdf(abs_url) or abs_url in seen_pdfs:
+        if not is_downloadable_pdf(abs_url) or abs_url in seen_pdfs:
             continue
         seen_pdfs.add(abs_url)
         documents.append(
             {
-                "label": clean_text(link.get_text(" ", strip=True)) or Path(abs_url).name,
+                "label": clean_text(link.get_text(" ", strip=True)) or Path(urlparse(abs_url).path).name,
                 "url": abs_url,
             }
         )
@@ -385,7 +439,19 @@ def parse_product_page(html: str, url: str) -> dict[str, Any]:
         raw_subs = jumps.get("data-subcategories") or ""
         subcategories = [tag_leaf(part) for part in raw_subs.split(",") if part.strip()]
 
-    main = soup.find("main") or soup
+    text_soup = BeautifulSoup(str(soup), "lxml")
+    for sel in (
+        "nav",
+        "footer",
+        "[data-cmp-is='hk-leadsgenerationform-v2']",
+        ".cmp-leadsgenerationform",
+        ".modal",
+        "[data-cmp-is='navigation2']",
+        "[data-cmp-is='hk-logindropdown-v2']",
+    ):
+        for node in text_soup.select(sel):
+            node.decompose()
+    main = text_soup.find("main") or text_soup
     page_text = clean_text(main.get_text(" ", strip=True))[:20000]
 
     return {
@@ -470,12 +536,12 @@ def write_outputs(
             writer.writerow(
                 {
                     "name": product.get("name", ""),
-                    "category": product.get("category", ""),
+                    "category": product.get("category_label") or display_label(product.get("category", "")),
                     "subcategories": " / ".join(product.get("subcategories") or []),
                     "url": product.get("url", ""),
                     "description": product.get("description", ""),
-                    "protection_period": overview.get("保障期", ""),
-                    "issue_age": overview.get("投保年齡", ""),
+                    "protection_period": overview_value(overview, "保障期"),
+                    "issue_age": overview_value(overview, "投保年齡"),
                     "document_count": len(product.get("documents") or []),
                     "pdf_files": "; ".join(
                         Path(item).name
@@ -498,7 +564,9 @@ def write_outputs(
         lines.append(f"## {product.get('name') or '(未命名)'}")
         lines.append(f"- 網址：{product.get('url')}")
         if product.get("category"):
-            lines.append(f"- 類別：{product['category']}")
+            lines.append(
+                f"- 類別：{product.get('category_label') or display_label(product['category'])}"
+            )
         if product.get("description"):
             lines.append(f"- 簡介：{product['description']}")
         for key, value in (product.get("overview") or {}).items():
@@ -515,7 +583,11 @@ def merge_product(base: dict[str, Any], page: dict[str, Any]) -> dict[str, Any]:
         if page.get(key):
             merged[key] = page[key]
     if page.get("subcategories"):
-        merged["subcategories"] = page["subcategories"]
+        chinese = merged.get("subcategory") or []
+        merged["subcategories"] = chinese or [display_label(s) for s in page["subcategories"]]
+    elif merged.get("subcategory"):
+        merged["subcategories"] = merged["subcategory"]
+    merged["category_label"] = display_label(merged.get("category") or "")
     merged["overview"] = page.get("overview") or {}
     merged["features"] = page.get("features") or []
     merged["documents"] = page.get("documents") or []
@@ -535,7 +607,16 @@ def run(args: argparse.Namespace) -> int:
     if args.include_sitemap:
         for url in discover_from_sitemap(http):
             by_url.setdefault(url, {"url": url, "name": "", "source": "sitemap"})
-    products = sorted(by_url.values(), key=lambda item: item["url"])
+    products = sorted(
+        by_url.values(),
+        key=lambda item: (
+            CATEGORY_JSON_PATHS.index(item.get("category"))
+            if item.get("category") in CATEGORY_JSON_PATHS
+            else 99,
+            item.get("sort_index", 10_000),
+            item.get("name") or item["url"],
+        ),
+    )
     if args.limit:
         products = products[: args.limit]
     print(f"找到 {len(products)} 個產品頁")
@@ -567,7 +648,8 @@ def run(args: argparse.Namespace) -> int:
             brochures.extend(parse_brochure_catalog(html, page_url))
     brochures = unique_brochures(brochures)
     for item in brochures:
-        all_pdfs.setdefault(item["pdf_url"], item["name"])
+        if not args.limit:
+            all_pdfs.setdefault(item["pdf_url"], item["name"])
     print(f"找到 {len(brochures)} 份產品簡介 PDF")
 
     if args.skip_pdfs:
